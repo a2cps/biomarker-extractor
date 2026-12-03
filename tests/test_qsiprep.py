@@ -2,9 +2,11 @@ from pathlib import Path
 
 import pytest
 
-# entrypoints import mpi4py, which needs an MPI installation
+# entrypoints import mpi4py, which needs an MPI installation.
+# tests/test_qsiprep_helpers.py covers the command line and eddy QC without MPI
 pytest.importorskip("mpi4py")
 
+from biomarkers import qsiprep_helpers
 from biomarkers.entrypoints import qsiprep
 
 
@@ -39,36 +41,50 @@ def test_get_args_removed_options():
         bidsdir=Path("/bids"), outdir=Path("/out"), work_dir=Path("/work")
     )
     assert "--fs-license-file" not in args
+    assert "--output-resolution" not in args
     assert "--mem_mb" not in args
     assert args[args.index("--mem-mb") + 1] == "1000"
 
 
-def test_get_eddy_args(tmp_path: Path):
-    bidsdir = tmp_path / "bids"
-    dwi = bidsdir / "sub-01" / "ses-V1" / "dwi"
-    dwi.mkdir(parents=True)
-    bval = dwi / "sub-01_ses-V1_dwi.bval"
-    bval.touch()
-    hmc_sdc_wf = (
-        tmp_path
-        / "work"
-        / "qsiprep_26_1_wf"
-        / "sub_01_ses_V1_wf"
-        / "dwi_preproc_ses_V1_wf"
-        / "hmc_sdc_wf"
+def test_get_args_defaults_are_the_production_command():
+    args = get_entrypoint(n_workers=9, mem_mb=32000).get_args(
+        bidsdir=Path("/bids"), outdir=Path("/out"), work_dir=Path("/work")
     )
-    hmc_sdc_wf.mkdir(parents=True)
-
-    args = qsiprep.get_eddy_args(
-        bidsdir, workdir=tmp_path / "work", outdir=tmp_path / "out"
+    assert args == qsiprep_helpers.qsiprep_args(
+        Path("/bids"),
+        Path("/out"),
+        Path("/work"),
+        eddy_params=Path("eddy.json"),
+        n_workers=9,
+        mem_mb=32000,
     )
 
-    assert args[0] == str(qsiprep.QSIPREP_BIN / "eddy_quad")
-    assert args[1] == str(hmc_sdc_wf / "eddy" / "eddy_corrected")
-    assert args[args.index("-idx") + 1] == str(
-        hmc_sdc_wf / "gather_inputs" / "eddy_index.txt"
+
+def test_check_outputs_boilerplate(tmp_path: Path):
+    logs = tmp_path / "qsiprep" / "logs"
+    logs.mkdir(parents=True)
+    assert not get_entrypoint(boilerplate_only=True).check_outputs(tmp_path)
+    (logs / "CITATION.md").touch()
+    assert get_entrypoint(boilerplate_only=True).check_outputs(tmp_path)
+    assert not get_entrypoint().check_outputs(tmp_path)
+
+
+def test_stage_scrubs_and_sets_timeout(tmp_path: Path):
+    src = tmp_path / "src"
+    (src / "sub-01" / "dwi").mkdir(parents=True)
+    sidecar = src / "sub-01" / "dwi" / "sub-01_dwi.json"
+    sidecar.write_text('{"StationName": "x", "TotalReadoutTime": 0.1}')
+    entrypoint = qsiprep.QSIPRepEntrypoint(
+        ins=[src],
+        outs=[tmp_path / "out"],
+        eddy_params=Path("eddy.json"),
+        job_deadline=10**12,
+        archive_reserve_s=100,
     )
-    assert args[args.index("-f") + 1] == str(
-        hmc_sdc_wf / "topup" / "fieldmap_HZ.nii.gz"
-    )
-    assert args[args.index("-b") + 1] == str(bval)
+    dst = entrypoint.stage(tmp_path / "dst")
+    staged = (dst / "sub-01" / "dwi" / "sub-01_dwi.json").read_text()
+    assert "StationName" not in staged
+    assert "TotalReadoutTime" in staged
+    # the original is never touched
+    assert "StationName" in sidecar.read_text()
+    assert entrypoint.timeout is not None and entrypoint.timeout > 100
